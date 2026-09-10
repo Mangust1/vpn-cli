@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""vpn — OpenVPN CLI for SAML (WEB_AUTH) and cert profiles, no OpenVPN Connect needed.
+
+  vpn profiles              list ~/.config/vpn/*.ovpn (★ = last used, ● = daemon installed)
+  vpn connect [profile]     connect; pops the SSO login in your browser when the server asks
+  vpn down|status|log       act on the running / last-used profile
+  vpn install <profile>     one-time, asks for sudo: root LaunchDaemon that idles on hold
+  vpn uninstall <profile>
+
+[profile] defaults to the last one connected. `up` = `connect`.
+
+Design: openvpn runs as a root LaunchDaemon with --management-hold, so nothing here needs
+sudo at runtime (Kajo's toggle included) — connect = `hold release` on the management unix
+socket, disconnect = SIGTERM (launchd restarts it back into hold). SSO: the daemon announces
+IV_SSO=webauth; the server answers AUTH_PENDING plus an INFOMSG with the login URL, we open
+it and just keep waiting — the Access Server completes the auth once the browser flow ends.
+"""
+import getpass, os, socket, subprocess, sys, time
+
+OPENVPN = "/opt/homebrew/sbin/openvpn"
+CONF = os.path.expanduser("~/.config/vpn")
+LAST = f"{CONF}/last"
+
+
+def cfg(name):   return f"{CONF}/{name}.ovpn"
+def sock(name):  return f"/var/run/vpn-{name}.sock"
+def log(name):   return f"/tmp/vpn-{name}.log"
+def label(name): return f"fi.mangusti.vpn.{name}"
+def plist(name): return f"/Library/LaunchDaemons/{label(name)}.plist"
+
+
+def profile_names():
+    return sorted(f[:-5] for f in os.listdir(CONF) if f.endswith(".ovpn")) if os.path.isdir(CONF) else []
+
+
+def last_used():
+    try:
+        return open(LAST).read().strip()
+    except OSError:
+        return None
+
+
+def mgmt(name, timeout=2):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock(name))
+    s.recv(4096)  # ">INFO:OpenVPN Management Interface ..."
+    return s
+
+
+def state(name):
+    """Last STATE line (list of fields) or None if the daemon isn't reachable."""
+    try:
+        s = mgmt(name)
+        s.sendall(b"state\n")
+        data = b""
+        while b"END" not in data:
+            data += s.recv(4096)
+        s.close()
+        lines = [l for l in data.decode(errors="replace").splitlines() if l and l[0].isdigit()]
+        return lines[-1].split(",") if lines else None
+    except OSError:
+        return None
+
+
+def profiles(_):
+    last = last_used()
+    for n in profile_names():
+        print(("★" if n == last else " ") + ("●" if os.path.exists(plist(n)) else " ") + " " + n)
+    if not profile_names():
+        print(f"no profiles — drop .ovpn files into {CONF}/")
+
+
+def connect(name):
+    if not os.path.exists(cfg(name)):
+        sys.exit(f"no profile {cfg(name)}\navailable: {', '.join(profile_names()) or 'none'}")
+    if not os.path.exists(plist(name)):
+        sys.exit(f"{name}: daemon not installed — run `vpn install {name}` once")
+    s = None
+    for _ in range(150):  # launchd throttles a respawn to 10 s right after `vpn down`
+        try:
+            s = mgmt(name, timeout=300); break
+        except OSError:
+            time.sleep(0.1)
+    if s is None:
+        sys.exit(f"{name}: daemon socket {sock(name)} not answering — see {log(name)}")
+    st = state(name)
+    if st and st[1] == "CONNECTED":
+        print(f"{name}: already connected ({st[3]})"); return
+    with open(LAST, "w") as f:
+        f.write(name)
+    # `hold off` so network-change reconnects don't re-hold; `hold release` starts this run.
+    s.sendall(b"state on\nhold off\nhold release\n")
+    opened = False
+    buf = ""
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        try:
+            chunk = s.recv(4096).decode(errors="replace")
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            line = line.strip()
+            if line.startswith(">INFOMSG:") and not opened:
+                # ">INFOMSG:WEB_AUTH:flags:url" or ">INFOMSG:OPEN_URL:url"
+                url = line.split(":", 3)[-1] if "WEB_AUTH" in line else line.split(":", 2)[-1]
+                if url.startswith("http"):
+                    print(f"SSO login → {url}")
+                    subprocess.run(["open", url]); opened = True
+            elif line.startswith(">STATE:"):
+                f = line[7:].split(",")
+                st = f[1] if len(f) > 1 else ""
+                if st == "AUTH_PENDING":
+                    print("waiting for browser login…")
+                elif st == "CONNECTED":
+                    print(f"{name}: connected, tunnel ip {f[3]}")
+                    s.close(); return
+                elif st == "EXITING":
+                    sys.exit(f"{name}: openvpn exited ({f[2]}) — see {log(name)}")
+            elif ">FATAL:" in line or "AUTH_FAILED" in line:
+                sys.exit(f"{name}: {line} — see {log(name)}")
+    down(name, quiet=True)
+    sys.exit(f"{name}: gave up waiting — see {log(name)}")
+
+
+def down(name, quiet=False):
+    try:
+        s = mgmt(name); s.sendall(b"signal SIGTERM\n"); s.close()
+        if not quiet: print(f"{name}: disconnecting")
+    except OSError:
+        if not quiet: print(f"{name}: daemon not running")
+
+
+def status(name):
+    st = state(name)
+    if not st:
+        print(f"{name}: down" if os.path.exists(plist(name)) else f"{name}: not installed")
+    elif st[1] == "CONNECTED":
+        print(f"{name}: connected ({st[3]})")
+    else:
+        print(f"{name}: {'off' if st[1] == 'CONNECTING' else st[1].lower()}")   # CONNECTING = held, idle
+
+
+def install(name):
+    if not os.path.exists(cfg(name)):
+        sys.exit(f"no profile {cfg(name)}")
+    user = getpass.getuser()
+    args = [OPENVPN, "--config", cfg(name), "--setenv", "IV_SSO", "webauth,openurl",
+            "--management", sock(name), "unix", "--management-client-user", user,
+            "--management-client-group", "staff", "--management-hold", "--verb", "3"]
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{label(name)}</string>
+  <key>ProgramArguments</key><array>
+    {''.join(f'<string>{a}</string>' for a in args)}
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{log(name)}</string>
+  <key>StandardErrorPath</key><string>{log(name)}</string>
+</dict></plist>
+"""
+    tmp = f"/tmp/{label(name)}.plist"
+    open(tmp, "w").write(xml)
+    # log file owned by us so `vpn log` can read what root appends (launchd opens it as root)
+    sh = (f"launchctl bootout system/{label(name)} 2>/dev/null; "
+          f"rm -f {log(name)} && touch {log(name)} && chown {user} {log(name)} && "
+          f"install -m 644 -o root -g wheel {tmp} {plist(name)} && launchctl bootstrap system {plist(name)}")
+    if subprocess.run(["sudo", "sh", "-c", sh]).returncode:
+        sys.exit("install failed")
+    for _ in range(50):
+        if state(name): print(f"{name}: daemon installed and idling — `vpn connect {name}`"); return
+        time.sleep(0.1)
+    sys.exit(f"daemon loaded but socket {sock(name)} not up — see {log(name)}")
+
+
+def uninstall(name):
+    sh = f"launchctl bootout system/{label(name)}; rm -f {plist(name)} {sock(name)}"
+    subprocess.run(["sudo", "sh", "-c", sh])
+    print(f"{name}: daemon removed")
+
+
+def main():
+    args = sys.argv[1:]
+    verb = args[0] if args else "status"
+    name = args[1] if len(args) > 1 else last_used() or (profile_names() or ["default"])[0]
+    verbs = {"connect": connect, "up": connect, "down": down, "status": status, "profiles": profiles,
+             "install": install, "uninstall": uninstall,
+             "log": lambda n: os.execvp("tail", ["tail", "-n", "40", "-f", log(n)])}
+    verbs.get(verb, lambda n: sys.exit(__doc__))(name)
+
+
+if __name__ == "__main__":
+    main()
