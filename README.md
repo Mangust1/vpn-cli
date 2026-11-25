@@ -12,6 +12,8 @@ vpn status                one line
 vpn log                   tail the openvpn log
 vpn install <profile>     one-time per profile (asks for sudo once)
 vpn uninstall <profile>
+vpn watch [profile]         # warn when the tunnel drops on its own (not after `vpn down`)
+vpn watch-install [profile] # keep the watcher running in the background (LaunchAgent, no sudo)
 ```
 
 `[profile]` defaults to the last one you connected. Python 3 stdlib only.
@@ -52,5 +54,6 @@ The daemon is root, but the only things you can tell it are "connect the profile
 ## Notes
 
 - The management socket is guarded by `--management-client-user`, i.e. peer credentials, not file mode.
+- Tunnel dies about an hour after connecting? The server renews keys and wants the login again: it pushed a session token (`auth-token` in the `PUSH_REPLY` log line) but not `auth-token-user`, so openvpn 2.x never sends the token back. Add `auth-token-user eA==` (any base64 username) to the profile.
 - Cert-only / autologin profiles work the same way, minus the browser step.
 - Spec references: OpenVPN `management-notes.txt` (`client-pending-auth`, `INFOMSG`), [openvpn-rfc/webauth.md](https://github.com/OpenVPN/openvpn-rfc/blob/master/webauth.md).

@@ -6,6 +6,8 @@
   vpn down|status|log       act on the running / last-used profile
   vpn install <profile>     one-time, asks for sudo: root LaunchDaemon that idles on hold
   vpn uninstall <profile>
+  vpn watch [profile]       warn (notification + sound) when the tunnel drops on its own
+  vpn watch-install [p]     keep `watch` running in the background (a LaunchAgent, no sudo)
 
 [profile] defaults to the last one connected. `up` = `connect`.
 
@@ -185,12 +187,72 @@ def uninstall(name):
     print(f"{name}: daemon removed")
 
 
+def step(line, connected):
+    """One log line -> (connected, dropped). A drop is the tunnel going away while it was up,
+    unless `vpn down` asked for it (the management command is logged just before the exit)."""
+    if "Initialization Sequence Completed" in line:
+        return True, False
+    if "MANAGEMENT: CMD 'signal SIGTERM'" in line:
+        return False, False
+    if connected and ("SIGUSR1[" in line or "SIGTERM[" in line or "Inactivity timeout" in line):
+        return False, True
+    return connected, False
+
+
+def watch(name):
+    """Follow the daemon's log and warn when the tunnel drops on its own. Reads the log, not
+    the management socket: that takes one client at a time and `connect` needs it."""
+    st = state(name)
+    connected = bool(st and st[1] == "CONNECTED")
+    tail = subprocess.Popen(["tail", "-n", "0", "-F", log(name)], stdout=subprocess.PIPE, text=True, errors="replace")
+    for line in tail.stdout:
+        connected, dropped = step(line, connected)
+        if dropped:
+            text = f"{name} dropped at {time.strftime('%H:%M')}. Reconnect to get it back."
+            subprocess.run(["osascript", "-e", f'display notification "{text}" with title "VPN dropped" sound name "Basso"'])
+
+
+def agent(name): return os.path.expanduser(f"~/Library/LaunchAgents/{label(name)}.watch.plist")
+
+
+def watch_install(name):
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{label(name)}.watch</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>{os.path.realpath(__file__)}</string><string>watch</string><string>{name}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+"""
+    open(agent(name), "w").write(xml)
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{label(name)}.watch"], stderr=subprocess.DEVNULL)
+    if subprocess.run(["launchctl", "bootstrap", domain, agent(name)]).returncode:
+        sys.exit("watch-install failed")
+    print(f"{name}: watching for drops (stop: launchctl bootout {domain}/{label(name)}.watch; rm {agent(name)})")
+
+
+def selftest(_):
+    up = "2026-01-01 10:00:00 Initialization Sequence Completed"
+    assert step(up, False) == (True, False)
+    assert step("x [OpenVPN Server] Inactivity timeout (--ping-restart), restarting", True) == (False, True)
+    assert step("x SIGUSR1[soft,ping-restart] received, process restarting", False) == (False, False)  # warned once
+    assert step("x MANAGEMENT: CMD 'signal SIGTERM'", True) == (False, False)                          # asked for
+    assert step("x SIGTERM[soft,exit-with-notification] received, process exiting", False) == (False, False)
+    assert step("x SIGTERM[soft,auth-failure] received, process exiting", True) == (False, True)
+    print("ok")
+
+
 def main():
     args = sys.argv[1:]
     verb = args[0] if args else "status"
     name = args[1] if len(args) > 1 else last_used() or (profile_names() or ["default"])[0]
     verbs = {"connect": connect, "up": connect, "down": down, "status": status, "profiles": profiles,
              "install": install, "uninstall": uninstall,
+             "watch": watch, "watch-install": watch_install, "selftest": selftest,
              "log": lambda n: os.execvp("tail", ["tail", "-n", "40", "-f", log(n)])}
     verbs.get(verb, lambda n: sys.exit(__doc__))(name)
 
